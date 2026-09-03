@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 import math
 import sys
@@ -108,6 +108,89 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = lmcache_init_logger(__name__)
+
+
+def _persistent_prefix_group_ids_from_config(
+    kv_cache_config: "KVCacheConfig | None",
+) -> tuple[int, ...]:
+    """Return LMCache persistent-prefix group ids.
+
+    This does NOT rewrite vLLM's own KV-transfer contract. Instead it builds a
+    connector-local projection used only for LMCache persistent prefix
+    store/load. Start from vLLM's transfer-enabled groups when available, then
+    drop groups whose KV cache spec is not prefix-cacheable (e.g. QSA
+    CircularBuffer scratch state).
+    """
+    if kv_cache_config is None:
+        return ()
+    transfer_group_ids = getattr(kv_cache_config, "transfer_group_ids", None)
+    groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+    candidate_group_ids = (
+        tuple(transfer_group_ids)
+        if transfer_group_ids is not None
+        else tuple(range(len(groups)))
+    )
+    return tuple(
+        group_id
+        for group_id in candidate_group_ids
+        if getattr(groups[group_id].kv_cache_spec, "prefix_cacheable", True)
+    )
+
+
+def _select_groups_by_ids(
+    groups: Sequence[Any],
+    selected_group_ids: Sequence[int],
+) -> list[Any]:
+    """Project a group sequence to the selected group ids."""
+    return [groups[group_id] for group_id in selected_group_ids]
+
+
+def _select_kv_caches_for_groups(
+    kv_cache_config: "KVCacheConfig | None",
+    kv_caches: Mapping[str, torch.Tensor],
+    selected_group_ids: Sequence[int],
+) -> dict[str, torch.Tensor]:
+    """Project registered KV tensors to the selected groups only."""
+    if kv_cache_config is None:
+        return dict(kv_caches)
+    groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+    selected_groups = _select_groups_by_ids(groups, selected_group_ids)
+    selected_layer_names = {
+        layer_name for group in selected_groups for layer_name in group.layer_names
+    }
+    return {
+        layer_name: kv_cache
+        for layer_name, kv_cache in kv_caches.items()
+        if layer_name in selected_layer_names
+    }
+
+
+def _project_kv_cache_config_for_groups(
+    kv_cache_config: "KVCacheConfig | None",
+    selected_group_ids: Sequence[int],
+) -> Any:
+    """Return a lightweight config view with the selected groups only."""
+    if kv_cache_config is None:
+        return None
+    groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    if groups is None:
+        return kv_cache_config
+
+    class _SelectedKVCacheConfigView:
+        def __init__(self, src: Any):
+            self.kv_cache_groups = list(
+                _select_groups_by_ids(src.kv_cache_groups, selected_group_ids)
+            )
+
+    return _SelectedKVCacheConfigView(kv_cache_config)
+
+
+def _select_group_block_ids(
+    block_ids: Sequence[list[int]] | tuple[list[int], ...],
+    selected_group_ids: Sequence[int],
+) -> tuple[list[int], ...]:
+    """Project per-group block-id lists to the selected group ids."""
+    return tuple(block_ids[group_id] for group_id in selected_group_ids)
 
 
 # Helper functions
@@ -447,10 +530,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(f"Unknown KVConnectorRole: {self.role}")
 
         kv_cache_config = getattr(self, "_kv_cache_config", None)
-        vllm_groups = (
+        all_vllm_groups = (
             getattr(kv_cache_config, "kv_cache_groups", ()) or ()
             if kv_cache_config is not None
             else ()
+        )
+        self._persistent_group_ids = _persistent_prefix_group_ids_from_config(
+            kv_cache_config
+        )
+        vllm_groups = _select_groups_by_ids(
+            all_vllm_groups, self._persistent_group_ids
         )
         # Tokens covered by one paged chunk (one block ID) of each engine
         # group, from the group's KV cache spec. Hybrid models can mix
@@ -533,8 +622,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         kv_caches = apply_kv_cache_group_edits(
             kv_cache_config, kv_caches, layout_hints=layout_hints
         )
+        persistent_kv_cache_config = _project_kv_cache_config_for_groups(
+            kv_cache_config, self._persistent_group_ids
+        )
+        kv_caches = _select_kv_caches_for_groups(
+            kv_cache_config, kv_caches, self._persistent_group_ids
+        )
         engine_group_infos = create_engine_group_infos_from_vllm(
-            kv_cache_config,
+            persistent_kv_cache_config,
             kv_caches,
             layout_hints=layout_hints,
             dcp_size=self._dcp_size,
@@ -937,6 +1032,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # to avoid duplication, which would corrupt the store path's block indexing.
         tracker = self._get_request_tracker(request.request_id)
         block_ids = blocks.get_block_ids() or ()
+        if self._persistent_group_ids:
+            block_ids = _select_group_block_ids(block_ids, self._persistent_group_ids)
 
         # Only append blocks beyond what's already tracked, per engine group.
         existing_counts = tracker.num_allocated_blocks()
@@ -1229,6 +1326,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
             # Update block ids
             new_block_ids = cached_reqs.new_block_ids[idx] or ()
+            if new_block_ids and self._persistent_group_ids:
+                new_block_ids = _select_group_block_ids(
+                    new_block_ids, self._persistent_group_ids
+                )
             if request_id not in cached_reqs.resumed_req_ids:
                 request_tracker.append_block_ids(new_block_ids)
 

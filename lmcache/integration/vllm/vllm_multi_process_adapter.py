@@ -1158,6 +1158,7 @@ class LMCacheMPWorkerAdapter:
             set_isolated_ipc(cfg[ExtraConfigDefault.isolated_ipc.name])
         else:
             self._mp_transfer_mode = None
+        self.server_url = server_url
         self.mq_client = MessageQueueClient(server_url, context)
         self._mq_timeout = mq_timeout
 
